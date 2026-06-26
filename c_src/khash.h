@@ -136,7 +136,11 @@ static const khint32_t __ac_prime_list[__ac_HASH_PRIME_SIZE] =
 #define __ac_set_isboth_false(flag, i) (flag[i>>4]&=~(3ul<<((i&0xfU)<<1)))
 #define __ac_set_isdel_true(flag, i) (flag[i>>4]|=1ul<<((i&0xfU)<<1))
 
-static const double __ac_HASH_UPPER = 0.77;
+#ifndef BITCASK_KHASH_UPPER
+#define BITCASK_KHASH_UPPER 0.77
+#endif
+
+static const double __ac_HASH_UPPER = BITCASK_KHASH_UPPER;
 
 #define KHASH_INIT(name, khkey_t, khval_t, kh_is_map, __hash_func, __hash_equal) \
 	typedef struct {													\

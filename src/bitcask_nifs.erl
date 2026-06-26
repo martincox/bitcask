@@ -77,6 +77,7 @@
 -include_lib("eqc/include/eqc.hrl").
 -endif.
 -compile([export_all, nowarn_export_all]).
+-export([khash_resize_test_config/2, khash_resize_test_stats/0]).
 -include_lib("eunit/include/eunit.hrl").
 -endif.
 
@@ -355,6 +356,12 @@ update_fstats(_Ref, _FileId, _Tstamp,
 -spec set_pending_delete(reference(), non_neg_integer()) ->
     ok.
 set_pending_delete(_Ref, _FileId) ->
+    erlang:nif_error({error, not_loaded}).
+
+khash_resize_test_config(_DelayUs, _ForceLog) ->
+    erlang:nif_error({error, not_loaded}).
+
+khash_resize_test_stats() ->
     erlang:nif_error({error, not_loaded}).
 
 -spec lock_acquire(string(), integer()) ->
@@ -820,6 +827,144 @@ keydir_wait_pending_test2() ->
     ok = receive waited -> ok
          after  1000 -> timeout_err
          end.
+
+-ifdef(KHASH_RESIZE_DELAY_TEST).
+
+keydir_khash_resize_latency_test_() ->
+    {timeout, 30, fun keydir_khash_resize_latency_test2/0}.
+
+keydir_khash_resize_latency_test2() ->
+    ok = khash_resize_test_config(50000, 1),
+    {ok, Ref} = keydir_new(),
+    try
+        MaxElapsed = keydir_khash_resize_puts(Ref, 1, 200, 50, 0),
+        io:format(user, "khash resize latency repro max_put_us=~p~n",
+                  [MaxElapsed]),
+        ?assert(MaxElapsed >= 20000)
+    after
+        ok = keydir_release(Ref),
+        ok = khash_resize_test_config(0, 0)
+    end.
+
+keydir_khash_resize_puts(_Ref, X, Last, _MeasureFrom, MaxElapsed) when X > Last ->
+    MaxElapsed;
+keydir_khash_resize_puts(Ref, X, Last, MeasureFrom, MaxElapsed) ->
+    Key = <<X:64>>,
+    Tstamp = bitcask_time:tstamp(),
+    T0 = erlang:monotonic_time(microsecond),
+    ok = keydir_put(Ref, Key, 0, 0, X, Tstamp, Tstamp),
+    T1 = erlang:monotonic_time(microsecond),
+    MaxElapsed2 = case X >= MeasureFrom of
+                      true -> max(T1 - T0, MaxElapsed);
+                      false -> MaxElapsed
+                  end,
+    keydir_khash_resize_puts(Ref, X + 1, Last, MeasureFrom, MaxElapsed2).
+
+-endif.
+
+-ifdef(KHASH_RESIZE_TEST).
+
+keydir_khash_real_growth_test_() ->
+    case os:getenv("BITCASK_KHASH_REAL_COUNT") of
+        false ->
+            [];
+        CountStr ->
+            Count = list_to_integer(CountStr),
+            Timeout = max(30, (Count div 25000) + 30),
+            {timeout, Timeout, fun() -> keydir_khash_real_growth_test2(Count) end}
+    end.
+
+keydir_khash_real_growth_test2(Count) ->
+    ok = khash_resize_test_config(0, 1),
+    {ok, Ref} = keydir_new(),
+    try
+        StartedAt = erlang:monotonic_time(microsecond),
+        {MaxPutUs, MaxPutAt} = keydir_khash_real_growth_puts(Ref, 1, Count, 0, 0),
+        TotalUs = erlang:monotonic_time(microsecond) - StartedAt,
+        {ResizeCount, MaxResizeUs, MaxResizeBuckets, LastResizeUs,
+         LastResizeBuckets} = khash_resize_test_stats(),
+        io:format(user,
+                  "khash real growth count=~p total_us=~p max_put_us=~p "
+                  "max_put_at=~p resize_count=~p max_resize_us=~p "
+                  "max_resize_before_buckets=~p last_resize_us=~p "
+                  "last_resize_before_buckets=~p~n",
+                  [Count, TotalUs, MaxPutUs, MaxPutAt, ResizeCount,
+                   MaxResizeUs, MaxResizeBuckets, LastResizeUs,
+                   LastResizeBuckets]),
+        ?assert(ResizeCount > 0)
+    after
+        ok = keydir_release(Ref),
+        ok = khash_resize_test_config(0, 0)
+    end.
+
+keydir_khash_real_growth_puts(_Ref, X, Last, MaxPutUs, MaxPutAt) when X > Last ->
+    {MaxPutUs, MaxPutAt};
+keydir_khash_real_growth_puts(Ref, X, Last, MaxPutUs, MaxPutAt) ->
+    Key = <<X:64>>,
+    Tstamp = bitcask_time:tstamp(),
+    T0 = erlang:monotonic_time(microsecond),
+    ok = keydir_put(Ref, Key, 0, 0, X, Tstamp, Tstamp),
+    PutUs = erlang:monotonic_time(microsecond) - T0,
+    {MaxPutUs2, MaxPutAt2} = case PutUs > MaxPutUs of
+                                 true -> {PutUs, X};
+                                 false -> {MaxPutUs, MaxPutAt}
+                             end,
+    keydir_khash_real_growth_puts(Ref, X + 1, Last, MaxPutUs2, MaxPutAt2).
+
+keydir_khash_real_churn_test_() ->
+    case os:getenv("BITCASK_KHASH_CHURN_BASE") of
+        false ->
+            [];
+        BaseStr ->
+            Base = list_to_integer(BaseStr),
+            Timeout = max(30, (Base div 10000) + 60),
+            {timeout, Timeout, fun() -> keydir_khash_real_churn_test2(Base) end}
+    end.
+
+keydir_khash_real_churn_test2(Base) ->
+    Delete = khash_env_int("BITCASK_KHASH_CHURN_DELETE", (Base * 4) div 5),
+    Puts = khash_env_int("BITCASK_KHASH_CHURN_PUTS", Base),
+    {ok, Ref} = keydir_new(),
+    try
+        {_, _} = keydir_khash_real_growth_puts(Ref, 1, Base, 0, 0),
+        keydir_khash_real_churn_deletes(Ref, 1, Delete),
+        ok = khash_resize_test_config(0, 1),
+        StartedAt = erlang:monotonic_time(microsecond),
+        FirstNewKey = Base + 1,
+        LastNewKey = Base + Puts,
+        {MaxPutUs, MaxPutAt} =
+            keydir_khash_real_growth_puts(Ref, FirstNewKey, LastNewKey, 0, 0),
+        TotalUs = erlang:monotonic_time(microsecond) - StartedAt,
+        {ResizeCount, MaxResizeUs, MaxResizeBuckets, LastResizeUs,
+         LastResizeBuckets} = khash_resize_test_stats(),
+        io:format(user,
+                  "khash real churn base=~p delete=~p puts=~p total_us=~p "
+                  "max_put_us=~p max_put_at=~p resize_count=~p "
+                  "max_resize_us=~p max_resize_before_buckets=~p "
+                  "last_resize_us=~p last_resize_before_buckets=~p~n",
+                  [Base, Delete, Puts, TotalUs, MaxPutUs, MaxPutAt,
+                   ResizeCount, MaxResizeUs, MaxResizeBuckets, LastResizeUs,
+                   LastResizeBuckets]),
+        ?assert(ResizeCount > 0)
+    after
+        ok = keydir_release(Ref),
+        ok = khash_resize_test_config(0, 0)
+    end.
+
+khash_env_int(Name, Default) ->
+    case os:getenv(Name) of
+        false -> Default;
+        Value -> list_to_integer(Value)
+    end.
+
+keydir_khash_real_churn_deletes(_Ref, X, Last) when X > Last ->
+    ok;
+keydir_khash_real_churn_deletes(Ref, X, Last) ->
+    Key = <<X:64>>,
+    ok = keydir_remove(Ref, Key, bitcask_time:tstamp()),
+    keydir_khash_real_churn_deletes(Ref, X + 1, Last).
+
+-endif.
 
 
 -ifdef(EQC).

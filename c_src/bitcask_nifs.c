@@ -36,6 +36,8 @@
 #include "khash.h"
 #include "murmurhash.h"
 
+#include <stdlib.h>
+#include <string.h>
 #include <stdio.h>
 
 #pragma GCC diagnostic push
@@ -131,6 +133,14 @@ static ErlNifResourceType* bitcask_keydir_RESOURCE;
 static ErlNifResourceType* bitcask_lock_RESOURCE;
 
 static ErlNifResourceType* bitcask_file_RESOURCE;
+
+static useconds_t khash_resize_delay_us = 0;
+static int khash_resize_force_log = 0;
+static uint64_t khash_resize_count = 0;
+static uint64_t khash_resize_max_elapsed_us = 0;
+static uint64_t khash_resize_last_elapsed_us = 0;
+static khint_t khash_resize_max_before_buckets = 0;
+static khint_t khash_resize_last_before_buckets = 0;
 
 typedef struct
 {
@@ -281,6 +291,125 @@ typedef struct
         int itr_status;                                 \
         kh_put(name, h, k, &itr_status); }
 
+static int khash_resize_log_enabled()
+{
+    char* value = getenv("BITCASK_KHASH_RESIZE_LOG");
+    return khash_resize_force_log ||
+        (value != NULL && strcmp(value, "0") != 0) ? 1 : 0;
+}
+
+static useconds_t khash_resize_delay_usec()
+{
+    char* value = getenv("BITCASK_KHASH_RESIZE_DELAY_US");
+    char* end = NULL;
+    unsigned long delay;
+
+    if (khash_resize_delay_us > 0)
+    {
+        return khash_resize_delay_us;
+    }
+
+    if (value == NULL || value[0] == '\0')
+    {
+        return 0;
+    }
+
+    delay = strtoul(value, &end, 10);
+    if (end == value)
+    {
+        return 0;
+    }
+
+    return (useconds_t)delay;
+}
+
+static uint64_t time_now_usec()
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return ((uint64_t)tv.tv_sec * 1000000) + (uint64_t)tv.tv_usec;
+}
+
+static khiter_t kh_put_entries_timed(bitcask_keydir* keydir,
+                                     entries_hash_t* hash,
+                                     bitcask_keydir_entry* entry,
+                                     const char* reason)
+{
+    int itr_status;
+    int will_resize = kh_put_will_resize(entries, hash);
+    int should_log = will_resize && khash_resize_log_enabled();
+    khint_t before_size = 0;
+    khint_t before_occupied = 0;
+    khint_t before_buckets = 0;
+    khint_t before_upper_bound = 0;
+    uint64_t started_at = 0;
+    useconds_t delay_usec = will_resize ? khash_resize_delay_usec() : 0;
+
+    if (will_resize)
+    {
+        before_size = hash->size;
+        before_occupied = hash->n_occupied;
+        before_buckets = hash->n_buckets;
+        before_upper_bound = hash->upper_bound;
+        started_at = time_now_usec();
+    }
+
+    if (delay_usec > 0)
+    {
+        usleep(delay_usec);
+    }
+
+    khiter_t itr = kh_put(entries, hash, entry, &itr_status);
+
+    if (will_resize)
+    {
+        uint64_t elapsed = time_now_usec() - started_at;
+
+        khash_resize_count++;
+        khash_resize_last_elapsed_us = elapsed;
+        khash_resize_last_before_buckets = before_buckets;
+        if (elapsed > khash_resize_max_elapsed_us)
+        {
+            khash_resize_max_elapsed_us = elapsed;
+            khash_resize_max_before_buckets = before_buckets;
+        }
+
+        if (should_log)
+        {
+        const char* hash_name = "unknown";
+        const char* keydir_name = "unnamed";
+
+        if (keydir != NULL)
+        {
+            if (hash == keydir->entries)
+            {
+                hash_name = "entries";
+            }
+            else if (hash == keydir->pending)
+            {
+                hash_name = "pending";
+            }
+            if (keydir->mutex != NULL && keydir->name[0] != '\0')
+            {
+                keydir_name = keydir->name;
+            }
+        }
+
+        fprintf(stderr,
+                "bitcask khash resize keydir=%s hash=%s reason=%s elapsed_us=%llu "
+                "ret=%d before_size=%u before_occupied=%u before_buckets=%u "
+                "before_upper=%u after_size=%u after_occupied=%u after_buckets=%u "
+                "after_upper=%u\n",
+                keydir_name, hash_name, reason, (unsigned long long)elapsed,
+                itr_status, before_size, before_occupied, before_buckets,
+                before_upper_bound, hash->size, hash->n_occupied,
+                hash->n_buckets, hash->upper_bound);
+        }
+    }
+
+    return itr;
+}
+
 
 // Handle lock helper functions
 #define LOCK(keydir)      { if (keydir->mutex) enif_mutex_lock(keydir->mutex); }
@@ -339,6 +468,8 @@ ERL_NIF_TERM bitcask_nifs_keydir_itr_release(ErlNifEnv* env, int argc, const ERL
 ERL_NIF_TERM bitcask_nifs_keydir_info(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 ERL_NIF_TERM bitcask_nifs_keydir_release(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 ERL_NIF_TERM bitcask_nifs_keydir_trim_fstats(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
+ERL_NIF_TERM bitcask_nifs_khash_resize_test_config(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
+ERL_NIF_TERM bitcask_nifs_khash_resize_test_stats(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 
 ERL_NIF_TERM bitcask_nifs_increment_file_id(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 
@@ -390,6 +521,8 @@ static ErlNifFunc nif_funcs[] =
     {"keydir_info", 1, bitcask_nifs_keydir_info},
     {"keydir_release", 1, bitcask_nifs_keydir_release},
     {"keydir_trim_fstats", 2, bitcask_nifs_keydir_trim_fstats},
+    {"khash_resize_test_config", 2, bitcask_nifs_khash_resize_test_config},
+    {"khash_resize_test_stats", 0, bitcask_nifs_khash_resize_test_stats},
 
     {"increment_file_id", 1, bitcask_nifs_increment_file_id},
     {"increment_file_id", 2, bitcask_nifs_increment_file_id},
@@ -1108,7 +1241,7 @@ static bitcask_keydir_entry* add_entry(bitcask_keydir* keydir,
     new_entry->tstamp = entry->tstamp;
     new_entry->key_sz = entry->key_sz;
     memcpy(new_entry->key, entry->key, entry->key_sz);
-    kh_put_set(entries, hash, new_entry);
+    kh_put_entries_timed(keydir, hash, new_entry, "add_entry");
 
     return new_entry;
 }
@@ -1744,7 +1877,8 @@ ERL_NIF_TERM bitcask_nifs_keydir_copy(ErlNifEnv* env, int argc, const ERL_NIF_TE
             {
                 bitcask_keydir_entry* curr = kh_key(keydir->entries, itr);
                 bitcask_keydir_entry* new = clone_entry(curr);
-                kh_put_set(entries, new_keydir->entries, new);
+                kh_put_entries_timed(new_keydir, new_keydir->entries, new,
+                                     "keydir_copy_entries");
             }
         }
         if (keydir->pending != NULL)
@@ -1758,7 +1892,8 @@ ERL_NIF_TERM bitcask_nifs_keydir_copy(ErlNifEnv* env, int argc, const ERL_NIF_TE
                 {
                     bitcask_keydir_entry* curr = kh_key(keydir->pending, itr);
                     bitcask_keydir_entry* new = clone_entry(curr);
-                    kh_put_set(entries, new_keydir->pending, new);
+                    kh_put_entries_timed(new_keydir, new_keydir->pending, new,
+                                         "keydir_copy_pending");
                 }
             }
         }
@@ -2164,6 +2299,39 @@ ERL_NIF_TERM bitcask_nifs_keydir_trim_fstats(ErlNifEnv* env, int argc, const ERL
     {
         return enif_make_badarg(env);
     }
+}
+
+ERL_NIF_TERM bitcask_nifs_khash_resize_test_config(ErlNifEnv* env, int argc,
+                                                   const ERL_NIF_TERM argv[])
+{
+    unsigned int delay_us;
+    unsigned int force_log;
+
+    if (enif_get_uint(env, argv[0], &delay_us) &&
+        enif_get_uint(env, argv[1], &force_log))
+    {
+        khash_resize_delay_us = (useconds_t)delay_us;
+        khash_resize_force_log = force_log != 0;
+        khash_resize_count = 0;
+        khash_resize_max_elapsed_us = 0;
+        khash_resize_last_elapsed_us = 0;
+        khash_resize_max_before_buckets = 0;
+        khash_resize_last_before_buckets = 0;
+        return ATOM_OK;
+    }
+
+    return enif_make_badarg(env);
+}
+
+ERL_NIF_TERM bitcask_nifs_khash_resize_test_stats(ErlNifEnv* env, int argc,
+                                                  const ERL_NIF_TERM argv[])
+{
+    return enif_make_tuple5(env,
+                            enif_make_uint64(env, khash_resize_count),
+                            enif_make_uint64(env, khash_resize_max_elapsed_us),
+                            enif_make_uint(env, khash_resize_max_before_buckets),
+                            enif_make_uint64(env, khash_resize_last_elapsed_us),
+                            enif_make_uint(env, khash_resize_last_before_buckets));
 }
 
 ERL_NIF_TERM bitcask_nifs_lock_acquire(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
@@ -2756,7 +2924,8 @@ static void merge_pending_entries(ErlNifEnv* env, bitcask_keydir* keydir)
                 else
                 {
                     // Move to entries, do not free
-                    kh_put_set(entries, keydir->entries, pending_entry);
+                    kh_put_entries_timed(keydir, keydir->entries, pending_entry,
+                                         "merge_pending_entries");
                 }
             }
             else
